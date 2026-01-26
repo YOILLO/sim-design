@@ -136,8 +136,10 @@ def main():
         developers=developers,
         scheduling_strategy=SchedulingStrategy.WATERFALL,
         max_testing_tasks=2,
-        interrupt_probability=0.02,
-        testing_phase_only=True
+        interrupt_probability=0.02,  # 2% для Waterfall
+        testing_phase_only=True,
+        enable_dynamic_metrics=True,  # Включаем динамическую корректировку метрик
+        apply_research_corrections=True  # Применяем корректировки на основе исследований
     )
 
     print("\nЗапуск симуляции...")

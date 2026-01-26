@@ -190,7 +190,7 @@ def create_mbd_tasks():
 def create_mbd_developers():
     """Создает разработчиков для MBD методологии"""
     developers = [
-        Developer(1, "Инженер", ["Документация", "Механика", "Электроника", "Верификация"]),
+        Developer(1, "Инженер", ["Документация", "Механика", "Электроника", "Верификация", "Внедрение"]),
         Developer(2, "Разработчик 1", ["Программное обеспечение", "Генерация кода", "Тестирование"]),
         Developer(3, "Разработчик 2", ["Программное обеспечение", "Генерация кода", "Тестирование"]),
     ]
@@ -214,7 +214,9 @@ def main():
         models=models,
         scheduling_strategy=SchedulingStrategy.MODEL_BASED,
         max_validation_tasks=2,
-        has_models=True
+        has_models=True,
+        enable_dynamic_metrics=True,  # Включаем динамическую корректировку метрик
+        apply_research_corrections=True  # Применяем корректировки на основе исследований
     )
 
     print("\nЗапуск симуляции...")

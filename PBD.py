@@ -206,7 +206,9 @@ def main():
         developers=developers,
         scheduling_strategy=SchedulingStrategy.PLATFORM_BASED,
         max_testing_tasks=2,
-        has_platforms=True
+        has_platforms=True,
+        enable_dynamic_metrics=True,  # Включаем динамическую корректировку метрик
+        apply_research_corrections=True  # Применяем корректировки на основе исследований
     )
 
     print("\nЗапуск симуляции...")

@@ -5,6 +5,7 @@ from collections import defaultdict
 import matplotlib.pyplot as plt
 from typing import List, Dict, Optional, Tuple, Any, Set
 from enum import Enum
+from dataclasses import dataclass
 
 
 class TaskType(Enum):
@@ -26,6 +27,29 @@ class SchedulingStrategy(Enum):
     MODEL_BASED = "model_based"  # По моделям
 
 
+@dataclass
+class RealData:
+    """Класс для хранения реальных данных выполнения задач"""
+    task_id: str
+    actual_hours: Optional[float] = None
+    test_passed: Optional[bool] = None
+    risk_occurred: Optional[bool] = None
+    risk_impact: Optional[float] = None
+    rework_count: Optional[int] = None
+    interrupted: Optional[bool] = None
+
+    def has_data(self) -> bool:
+        """Проверяет, есть ли реальные данные"""
+        return any([
+            self.actual_hours is not None,
+            self.test_passed is not None,
+            self.risk_occurred is not None,
+            self.risk_impact is not None,
+            self.rework_count is not None,
+            self.interrupted is not None
+        ])
+
+
 class Task:
     """Универсальный класс задачи для всех методологий"""
 
@@ -39,11 +63,16 @@ class Task:
                  task_type: TaskType = TaskType.REGULAR,
                  model_id: Optional[str] = None,
                  platform: Optional[str] = None,
-                 risk_factor: float = 0.2,
-                 risk_impact: float = 0.5,
-                 test_failure_rate: float = 0.0,
+                 # Динамические метрики (будут корректироваться)
+                 risk_factor: float = 0.2,  # Изначально 20%, по данным [7,12] ~54%
+                 risk_impact: float = 0.5,  # Изначально 50%, по данным [7,12] ~44%
+                 test_failure_rate: float = 0.0,  # Будет корректироваться по реальным данным
                  rework_targets: List[str] = None,
-                 context_switch_penalty: float = 0.15):
+                 # Статические метрики (из исследований)
+                 context_switch_penalty: float = 0.15,  # 15% из исходного кода
+                 interrupt_probability: float = 0.02,  # 2% для waterfall, 1% для V/Y-chart
+                 stochastic_variation_sigma: float = 0.15,  # 15% из исходного кода
+                 rework_time_multiplier: float = 1.20):  # 20% из исходного кода
 
         self.id = task_id
         self.name = name
@@ -60,16 +89,31 @@ class Task:
         self.completed = False
         self.start_time = None
         self.end_time = None
+
+        # Динамические метрики (будут корректироваться)
         self.risk_factor = risk_factor
         self.risk_impact = risk_impact
         self.test_failure_rate = test_failure_rate
         self.rework_targets = rework_targets or []
+
+        # Статические метрики (изначальные значения)
         self.context_switch_penalty = context_switch_penalty
+        self.interrupt_probability = interrupt_probability
+        self.stochastic_variation_sigma = stochastic_variation_sigma
+        self.rework_time_multiplier = rework_time_multiplier
+
+        # Данные выполнения
         self.test_attempts = 0
         self.rework_count = 0
         self.assigned_developer = None
         self.interrupted = False
+        self.real_data = None  # Ссылка на реальные данные
 
+        # Для вычисления отклонений
+        self.variance_accumulator = 0.0
+        self.execution_samples = 0
+
+        # Автоматическое определение типа задачи
         if self.task_type == TaskType.REGULAR:
             if self.id.startswith("TEST") or "тестирование" in self.name.lower():
                 self.task_type = TaskType.TESTING
@@ -94,40 +138,97 @@ class Task:
     def is_model_task(self) -> bool:
         return self.model_id is not None or self.task_type == TaskType.MODEL
 
+    def apply_real_data(self, real_data: RealData):
+        """Применяет реальные данные к задаче"""
+        self.real_data = real_data
+
+        if real_data.actual_hours is not None:
+            self.actual_hours = real_data.actual_hours
+            self.remaining_hours = real_data.actual_hours
+
+        if real_data.rework_count is not None:
+            self.rework_count = real_data.rework_count
+
+        if real_data.interrupted is not None:
+            self.interrupted = real_data.interrupted
+
     def apply_stochastic_effect(self):
-        variation = np.random.lognormal(mean=0, sigma=0.15)
+        """Применяет стохастическую вариацию с корректировкой на основе реальных данных"""
+        if self.real_data and self.real_data.actual_hours is not None:
+            # Используем реальное время выполнения
+            variation = (self.real_data.actual_hours - self.planned_hours) / self.planned_hours
+        else:
+            # Используем логнормальное распределение с корректировкой сигмы
+            variation = np.random.lognormal(mean=0, sigma=self.stochastic_variation_sigma)
+
         self.actual_hours = max(
             self.planned_hours * 0.7,
             min(self.planned_hours * 1.5, self.planned_hours * (1 + variation))
         )
         self.remaining_hours = self.actual_hours
 
-    def apply_risk_event(self) -> bool:
-        if random.random() < self.risk_factor:
-            impact = 1 + random.random() * self.risk_impact
-            self.remaining_hours *= impact
-            return True
+    def apply_risk_event(self, simulator) -> bool:
+        """Применяет риск с корректировкой на основе реальных данных"""
+        if self.real_data and self.real_data.risk_occurred is not None:
+            # Используем реальные данные о риске
+            if self.real_data.risk_occurred:
+                impact = 1 + (self.real_data.risk_impact or self.risk_impact)
+                self.remaining_hours *= impact
+                return True
+            return False
+        else:
+            # Используем динамическую оценку риска
+            if random.random() < self.risk_factor:
+                impact = 1 + random.random() * self.risk_impact
+                self.remaining_hours *= impact
+                return True
         return False
 
     def apply_context_switch(self):
+        """Применяет штраф за переключение контекста"""
         penalty = self.remaining_hours * self.context_switch_penalty
         self.remaining_hours += penalty
         self.interrupted = True
 
-    def run_test(self) -> bool:
+    def run_test(self, simulator) -> bool:
+        """Выполняет тест с корректировкой на основе реальных данных"""
         self.test_attempts += 1
-        if random.random() < self.test_failure_rate:
-            return False
-        return True
+
+        if self.real_data and self.real_data.test_passed is not None:
+            # Используем реальный результат теста
+            test_passed = self.real_data.test_passed
+        else:
+            # Используем динамическую вероятность неудачи
+            test_passed = random.random() >= self.test_failure_rate
+
+        # Обновляем статистику для корректировки метрики
+        if not self.real_data or self.real_data.test_passed is None:
+            simulator.update_test_statistics(self.id, test_passed)
+
+        return test_passed
 
     def reset_for_rework(self):
+        """Сброс задачи для доработки"""
         self.completed = False
         self.started = False
         self.start_time = None
         self.end_time = None
         self.rework_count += 1
         self.assigned_developer = None
-        self.remaining_hours = self.planned_hours * (1 + 0.2 * self.rework_count)
+        self.remaining_hours = self.planned_hours * (self.rework_time_multiplier ** self.rework_count)
+
+    def update_metrics_from_experience(self, actual_hours: float, risk_occurred: bool = None,
+                                       risk_impact: float = None, test_passed: bool = None):
+        """Обновляет метрики на основе реального опыта выполнения"""
+        self.execution_samples += 1
+
+        # Обновляем оценку стохастической вариации
+        deviation = abs(actual_hours - self.planned_hours) / self.planned_hours
+        self.variance_accumulator += deviation
+
+        # Если достаточно данных, корректируем сигму
+        if self.execution_samples >= 5:
+            self.stochastic_variation_sigma = self.variance_accumulator / self.execution_samples * 0.8
 
 
 class Model:
@@ -163,6 +264,7 @@ class Developer:
         self.idle_history = []
         self.current_idle_start = 0
         self.interruptions = 0
+        self.tasks_completed = 0
 
     def start_task(self, task: Task, start_time: float):
         self.current_task = task
@@ -178,21 +280,26 @@ class Developer:
 
         self.work_history.append((start_time, task))
 
-    def interrupt(self, current_time: float) -> Optional[Task]:
+    def interrupt(self, current_time: float, interrupt_probability: float) -> Optional[Task]:
+        """Прерывает задачу с вероятностью interrupt_probability"""
         if not self.current_task:
             return None
 
-        worked_time = current_time - self.task_start_time
-        self.current_task.remaining_hours -= worked_time
-        self.current_task.apply_context_switch()
+        # Проверяем прерывание
+        if random.random() < interrupt_probability:
+            worked_time = current_time - self.task_start_time
+            self.current_task.remaining_hours -= worked_time
+            self.current_task.apply_context_switch()
 
-        interrupted_task = self.current_task
-        self.current_task = None
-        self.free = True
-        self.current_idle_start = current_time
-        self.interruptions += 1
+            interrupted_task = self.current_task
+            self.current_task = None
+            self.free = True
+            self.current_idle_start = current_time
+            self.interruptions += 1
 
-        return interrupted_task
+            return interrupted_task
+
+        return None
 
     def finish_task(self, finish_time: float) -> Optional[Task]:
         if not self.current_task:
@@ -202,6 +309,7 @@ class Developer:
         task.end_time = finish_time
         task.completed = True
         task.remaining_hours = 0
+        self.tasks_completed += 1
 
         self.current_task = None
         self.free = True
@@ -211,31 +319,63 @@ class Developer:
 
 
 class ProjectSimulator:
-    """Универсальный симулятор проекта"""
+    """Универсальный симулятор проекта с корректировкой метрик"""
 
     def __init__(self,
                  tasks: List[Task],
                  developers: List[Developer],
+                 real_data: Dict[str, RealData] = None,  # Словарь реальных данных по task_id
                  models: Optional[List[Model]] = None,
                  scheduling_strategy: SchedulingStrategy = SchedulingStrategy.PARALLEL,
                  max_validation_tasks: int = 1,
                  max_testing_tasks: int = 1,
                  has_models: bool = False,
                  has_platforms: bool = False,
-                 interrupt_probability: float = 0.02,
-                 testing_phase_only: bool = False):
+                 interrupt_probability: float = None,  # Будет корректироваться
+                 testing_phase_only: bool = False,
+                 # Метрики для корректировки
+                 enable_dynamic_metrics: bool = True,
+                 # Параметры корректировки из отчета
+                 apply_research_corrections: bool = True):
 
         self.tasks = tasks
         self.developers = developers
+        self.real_data = real_data or {}
         self.models = {model.id: model for model in models} if models else {}
         self.scheduling_strategy = scheduling_strategy
         self.max_validation_tasks = max_validation_tasks
         self.max_testing_tasks = max_testing_tasks
         self.has_models = has_models
         self.has_platforms = has_platforms
-        self.interrupt_probability = interrupt_probability
         self.testing_phase_only = testing_phase_only
+        self.enable_dynamic_metrics = enable_dynamic_metrics
+        self.apply_research_corrections = apply_research_corrections
 
+        # Корректировка interrupt_probability в зависимости от методологии
+        if interrupt_probability is None:
+            if scheduling_strategy == SchedulingStrategy.WATERFALL:
+                self.interrupt_probability = 0.02  # 2% для waterfall
+            elif scheduling_strategy in [SchedulingStrategy.PARALLEL,
+                                         SchedulingStrategy.PLATFORM_BASED,
+                                         SchedulingStrategy.MODEL_BASED]:
+                self.interrupt_probability = 0.01  # 1% для других методологий
+            else:
+                self.interrupt_probability = 0.02  # По умолчанию
+        else:
+            self.interrupt_probability = interrupt_probability
+
+        # Статистика для корректировки динамических метрик
+        self.test_statistics = {'total': 0, 'failed': 0}
+        self.risk_statistics = {'total': 0, 'occurred': 0, 'impact_sum': 0.0}
+
+        # Корректировка метрик на основе исследований из отчета
+        if self.apply_research_corrections:
+            self._apply_research_based_corrections()
+
+        # Применяем реальные данные к задачам
+        self._apply_real_data_to_tasks()
+
+        # Инициализация симуляции
         self.current_time = 0
         self.completed = set()
         self.ready_queue = []
@@ -258,6 +398,104 @@ class ProjectSimulator:
 
         self._initialize_simulation()
 
+    def _apply_research_based_corrections(self):
+        """Применяет корректировки метрик на основе исследований из отчета"""
+        # Корректировка статических метрик на основе исследований
+        for task in self.tasks:
+            # Собираем статистику по метрикам
+            original_context_switch = task.context_switch_penalty
+            original_stochastic = task.stochastic_variation_sigma
+            original_rework = task.rework_time_multiplier
+            original_risk_factor = task.risk_factor
+            original_risk_impact = task.risk_impact
+
+            # Применяем корректировки из исследований:
+            # context_switch_penalty: 15% -> 17% (из исследований [8,10,14])
+            task.context_switch_penalty = 0.17
+
+            # stochastic_variation_sigma: 15% -> 36% (среднее из исследования [11])
+            task.stochastic_variation_sigma = 0.36
+
+            # rework_time_multiplier: 20% -> 10.72% до релиза (из исследований [3,4])
+            task.rework_time_multiplier = 1.1072
+
+            # risk_factor и risk_impact из исследований [7,12]
+            # risk_factor: 20% -> 54% (усредненное из исследований)
+            # risk_impact: 50% -> 44% (усредненное из исследований)
+            if original_risk_factor == 0.2:  # Если значение по умолчанию
+                task.risk_factor = 0.54
+                task.risk_impact = 0.44
+
+            # interrupt_probability уже настроена в конструкторе в зависимости от методологии
+
+            # Для тестовых задач корректируем test_failure_rate на основе исследований [5,6]
+            if task.is_testing_task and task.test_failure_rate in [0.0, 0.2, 0.3, 0.4]:
+                # Устанавливаем средние значения из исследований
+                if "генератор" in task.name.lower() or "лабиринт" in task.name.lower():
+                    task.test_failure_rate = 0.3  # Среднее для сложных алгоритмов
+                elif "интеграци" in task.name.lower() or "систем" in task.name.lower():
+                    task.test_failure_rate = 0.4  # Выше для интеграционных тестов
+                elif "пользователь" in task.name.lower() or "интерфейс" in task.name.lower():
+                    task.test_failure_rate = 0.2  # Ниже для UI тестов
+                else:
+                    task.test_failure_rate = 0.3  # Значение по умолчанию из исследований
+
+    def _apply_real_data_to_tasks(self):
+        """Применяет реальные данные к соответствующим задачам"""
+        for task in self.tasks:
+            if task.id in self.real_data:
+                task.apply_real_data(self.real_data[task.id])
+
+                # Если есть реальные данные о тесте и он провален, добавляем rework_targets в очередь
+                real_data = self.real_data[task.id]
+                if (real_data.test_passed is not None and
+                        not real_data.test_passed and
+                        task.rework_targets):
+                    self.rework_queue.extend(task.rework_targets)
+
+    def update_test_statistics(self, task_id: str, test_passed: bool):
+        """Обновляет статистику тестов для корректировки test_failure_rate"""
+        if not self.enable_dynamic_metrics:
+            return
+
+        self.test_statistics['total'] += 1
+        if not test_passed:
+            self.test_statistics['failed'] += 1
+
+        # Корректируем test_failure_rate для всех тестовых задач
+        if self.test_statistics['total'] > 0 and self.enable_dynamic_metrics:
+            new_failure_rate = self.test_statistics['failed'] / self.test_statistics['total']
+
+            # Применяем сглаживание (экспоненциальное скользящее среднее)
+            for task in self.tasks:
+                if task.is_testing_task:
+                    # Сглаживаем обновление: 70% старое значение, 30% новое
+                    task.test_failure_rate = 0.7 * task.test_failure_rate + 0.3 * new_failure_rate
+
+    def update_risk_statistics(self, task_id: str, risk_occurred: bool, risk_impact: float = None):
+        """Обновляет статистику рисков для корректировки risk_factor и risk_impact"""
+        if not self.enable_dynamic_metrics:
+            return
+
+        self.risk_statistics['total'] += 1
+        if risk_occurred:
+            self.risk_statistics['occurred'] += 1
+            if risk_impact is not None:
+                self.risk_statistics['impact_sum'] += risk_impact
+
+        # Корректируем метрики рисков
+        if self.risk_statistics['total'] > 0 and self.enable_dynamic_metrics:
+            new_risk_factor = self.risk_statistics['occurred'] / self.risk_statistics['total']
+
+            new_risk_impact = 0.5  # Значение по умолчанию
+            if self.risk_statistics['occurred'] > 0:
+                new_risk_impact = self.risk_statistics['impact_sum'] / self.risk_statistics['occurred']
+
+            # Применяем сглаживание
+            for task in self.tasks:
+                task.risk_factor = 0.8 * task.risk_factor + 0.2 * new_risk_factor
+                task.risk_impact = 0.8 * task.risk_impact + 0.2 * new_risk_impact
+
     def _initialize_simulation(self):
         for task in self.tasks:
             self.dep_count[task.id] = len(task.dependencies)
@@ -267,6 +505,7 @@ class ProjectSimulator:
             if self.has_platforms:
                 self.platform_progress[task.platform]['total'] += 1
 
+        # Применяем стохастические эффекты с учетом реальных данных
         for task in self.tasks:
             task.apply_stochastic_effect()
 
@@ -297,27 +536,18 @@ class ProjectSimulator:
 
     def _check_deadlock_situation(self) -> bool:
         """Проверяет наличие deadlock ситуации"""
-        # Проверяем, есть ли незавершенные задачи
         incomplete_tasks = [t for t in self.tasks if not t.completed]
         if not incomplete_tasks:
             return False
 
-        # Проверяем, есть ли задачи в очередях
         has_tasks_in_queues = (bool(self.ready_queue) or
                                bool(self.rework_queue) or
                                any(bool(q) for q in self.platform_queues.values()))
 
-        # Проверяем, есть ли активные задачи
         has_active_tasks = any(not dev.free for dev in self.developers)
 
-        # Проверяем, есть ли события в будущем
         has_future_events = any(event_time > self.current_time for event_time, _, _ in self.events)
 
-        # Deadlock, если:
-        # 1. Есть незавершенные задачи
-        # 2. Нет задач в очередях (ничего нельзя назначить)
-        # 3. Нет активных задач (ничего не выполняется)
-        # 4. Нет событий в будущем (ничего не запланировано)
         if incomplete_tasks and not has_tasks_in_queues and not has_active_tasks and not has_future_events:
             return True
 
@@ -336,9 +566,7 @@ class ProjectSimulator:
                not (self.testing_phase_only and self.testing_completed) and
                not self.deadlock_detected):
 
-            # Проверяем, все ли задачи выполнены
             if self._check_all_tasks_completed():
-                # Завершаем выполнение всех разработчиков
                 for dev in self.developers:
                     if not dev.free and dev.current_task:
                         dev.finish_task(self.current_time)
@@ -347,7 +575,6 @@ class ProjectSimulator:
 
             progress_made = False
 
-            # Проверяем deadlock
             if self._check_deadlock_situation():
                 consecutive_deadlock_checks += 1
                 if consecutive_deadlock_checks >= max_consecutive_deadlock:
@@ -372,18 +599,15 @@ class ProjectSimulator:
                 if event_type == "finish_task":
                     self._handle_task_completion(event_data)
                 elif event_type == "check_interrupts":
-                    # Не добавляем новые события check_interrupts, если все задачи выполнены
                     if not self._check_all_tasks_completed():
                         self._handle_interrupt_check()
 
             if self.testing_phase_only and self._check_testing_completed():
                 self.testing_completed = True
 
-            # Улучшенная логика продвижения времени при отсутствии прогресса
             if not progress_made:
                 steps_without_progress += 1
 
-                # Пытаемся найти причину отсутствия прогресса
                 if steps_without_progress % 1000 == 0:
                     print(f"Шагов без прогресса: {steps_without_progress}, Время: {self.current_time}")
                     print(f"  Очередь готовых задач: {len(self.ready_queue)}")
@@ -392,7 +616,6 @@ class ProjectSimulator:
                     print(
                         f"  Свободных разработчиков: {sum(1 for d in self.developers if d.free)}/{len(self.developers)}")
 
-                    # Показываем несколько первых задач в очереди
                     if self.ready_queue:
                         print("  Первые 3 задачи в очереди:")
                         for i, (priority, hours, task_id, category) in enumerate(list(self.ready_queue)[:3]):
@@ -401,13 +624,12 @@ class ProjectSimulator:
                                 print(
                                     f"    {task_id} ({task.name}): приоритет {priority}, часов {hours}, категория {category}")
 
-                # Если есть события в будущем, переходим к ближайшему
                 if self.events:
                     next_event_time = self.events[0][0]
                     if next_event_time > self.current_time:
                         self.current_time = next_event_time
                     else:
-                        self.current_time += 0.1  # Меньший шаг для точности
+                        self.current_time += 0.1
                 else:
                     self.current_time += 0.1
             else:
@@ -471,7 +693,6 @@ class ProjectSimulator:
             priority, hours, task_id, category = heapq.heappop(self.ready_queue)
             task = self.task_details[task_id]
 
-            # Проверяем ограничения
             if task.is_validation_task and self.current_validation_tasks >= self.max_validation_tasks:
                 temp_tasks.append((priority, hours, task_id, category))
                 continue
@@ -480,7 +701,6 @@ class ProjectSimulator:
                 temp_tasks.append((priority, hours, task_id, category))
                 continue
 
-            # Ищем подходящего разработчика
             suitable_devs = [dev for dev in free_devs if category in dev.skills]
 
             if suitable_devs:
@@ -489,7 +709,12 @@ class ProjectSimulator:
                 self.history.append((self.current_time, "start", task.id, task.category, developer.id))
                 self.task_developer[task.id] = developer.id
 
-                finish_time = self.current_time + task.remaining_hours
+                # Проверяем наличие реальных данных о времени выполнения
+                if task.real_data and task.real_data.actual_hours is not None:
+                    finish_time = self.current_time + task.real_data.actual_hours
+                else:
+                    finish_time = self.current_time + task.remaining_hours
+
                 heapq.heappush(self.events, (finish_time, "finish_task", task.id))
 
                 if task.is_validation_task:
@@ -502,7 +727,6 @@ class ProjectSimulator:
             else:
                 temp_tasks.append((priority, hours, task_id, category))
 
-        # Возвращаем не назначенные задачи обратно в очередь
         for task_data in temp_tasks:
             heapq.heappush(self.ready_queue, task_data)
 
@@ -512,7 +736,6 @@ class ProjectSimulator:
         assigned = False
         platform_order = list(self.platform_queues.keys())
 
-        # Сортируем платформы по количеству доступных задач
         platform_order.sort(key=lambda p: len(self.platform_queues[p]))
 
         for platform in platform_order:
@@ -538,7 +761,11 @@ class ProjectSimulator:
                     self.history.append((self.current_time, "start", task.id, task.category, developer.id))
                     self.task_developer[task.id] = developer.id
 
-                    finish_time = self.current_time + task.remaining_hours
+                    if task.real_data and task.real_data.actual_hours is not None:
+                        finish_time = self.current_time + task.real_data.actual_hours
+                    else:
+                        finish_time = self.current_time + task.remaining_hours
+
                     heapq.heappush(self.events, (finish_time, "finish_task", task.id))
 
                     if task.is_testing_task:
@@ -549,7 +776,6 @@ class ProjectSimulator:
                 else:
                     temp_tasks.append((priority, hours, task_id))
 
-            # Возвращаем задачи обратно в очередь платформы
             for task_data in temp_tasks:
                 heapq.heappush(queue, task_data)
 
@@ -592,7 +818,11 @@ class ProjectSimulator:
                 self.history.append((self.current_time, "start", task.id, task.category, developer.id))
                 self.task_developer[task.id] = developer.id
 
-                finish_time = self.current_time + task.remaining_hours
+                if task.real_data and task.real_data.actual_hours is not None:
+                    finish_time = self.current_time + task.real_data.actual_hours
+                else:
+                    finish_time = self.current_time + task.remaining_hours
+
                 heapq.heappush(self.events, (finish_time, "finish_task", task.id))
 
                 if task.is_validation_task:
@@ -606,7 +836,6 @@ class ProjectSimulator:
             else:
                 temp_tasks.append((priority, hours, task_id, category))
 
-        # Возвращаем задачи обратно в очередь
         for task_data in temp_tasks:
             heapq.heappush(self.ready_queue, task_data)
 
@@ -627,12 +856,33 @@ class ProjectSimulator:
         if not developer or not developer.current_task or developer.current_task.id != task_id:
             return
 
-        # Проверяем тестовые задачи на неудачу
+        # Проверяем наличие реальных данных
+        has_real_data = task.real_data is not None
+
+        # Обработка тестовых задач
         if task.is_testing_task and task.test_failure_rate > 0:
-            test_passed = task.run_test()
+            if has_real_data and task.real_data.test_passed is not None:
+                # Используем реальный результат теста
+                test_passed = task.real_data.test_passed
+                self.update_test_statistics(task_id, test_passed)
+            else:
+                # Выполняем тест с динамической корректировкой
+                test_passed = task.run_test(self)
+
             if not test_passed:
                 self._handle_test_failure(task)
                 return
+
+        # Обработка рисков
+        if not has_real_data or task.real_data.risk_occurred is None:
+            risk_occurred = task.apply_risk_event(self)
+            if risk_occurred:
+                risk_impact = (task.remaining_hours - task.planned_hours) / task.planned_hours
+                self.update_risk_statistics(task_id, True, risk_impact)
+        else:
+            # Используем реальные данные о риске
+            if task.real_data.risk_occurred:
+                self.update_risk_statistics(task_id, True, task.real_data.risk_impact)
 
         # Обработка верификационных задач для моделей
         if task.task_type == TaskType.VERIFICATION and task.model_id:
@@ -681,7 +931,7 @@ class ProjectSimulator:
                         (child.priority, child.actual_hours, child.id, child.category)
                     )
 
-        # Добавляем следующее событие проверки прерываний, только если есть активные задачи
+        # Добавляем следующее событие проверки прерываний
         if any(not dev.free for dev in self.developers):
             next_check = self.current_time + 1
             heapq.heappush(self.events, (next_check, "check_interrupts", None))
@@ -713,37 +963,39 @@ class ProjectSimulator:
                 self.history.append((self.current_time, "return_to_stage", rework_target, "Rework", None))
 
     def _handle_interrupt_check(self):
-        # Проверяем только активных разработчиков
         active_developers = [dev for dev in self.developers if not dev.free]
         if not active_developers:
             return
 
         interrupted_any = False
         for developer in active_developers:
-            if random.random() < self.interrupt_probability:
-                task = developer.interrupt(self.current_time)
-                if task:
-                    self.history.append((self.current_time, "interrupt", task.id, task.category, developer.id))
+            # Используем interrupt_probability задачи или общее значение
+            task = developer.current_task
+            interrupt_prob = task.interrupt_probability if task else self.interrupt_probability
 
-                    # Возвращаем задачу в соответствующую очередь
-                    if self.scheduling_strategy == SchedulingStrategy.PLATFORM_BASED:
-                        heapq.heappush(
-                            self.platform_queues[task.platform],
-                            (task.priority, task.remaining_hours, task.id)
-                        )
-                    else:
-                        heapq.heappush(
-                            self.ready_queue,
-                            (task.priority, task.remaining_hours, task.id, task.category)
-                        )
+            interrupted_task = developer.interrupt(self.current_time, interrupt_prob)
+            if interrupted_task:
+                self.history.append(
+                    (self.current_time, "interrupt", interrupted_task.id, interrupted_task.category, developer.id))
 
-                    if task.is_testing_task:
-                        self.current_testing_tasks -= 1
+                if self.scheduling_strategy == SchedulingStrategy.PLATFORM_BASED:
+                    heapq.heappush(
+                        self.platform_queues[interrupted_task.platform],
+                        (interrupted_task.priority, interrupted_task.remaining_hours, interrupted_task.id)
+                    )
+                else:
+                    heapq.heappush(
+                        self.ready_queue,
+                        (interrupted_task.priority, interrupted_task.remaining_hours, interrupted_task.id,
+                         interrupted_task.category)
+                    )
 
-                    task.assigned_developer = None
-                    interrupted_any = True
+                if interrupted_task.is_testing_task:
+                    self.current_testing_tasks -= 1
 
-        # Добавляем следующее событие проверки прерываний, только если были прерывания
+                interrupted_task.assigned_developer = None
+                interrupted_any = True
+
         if interrupted_any and any(not dev.free for dev in self.developers):
             next_check = self.current_time + 1
             heapq.heappush(self.events, (next_check, "check_interrupts", None))
@@ -774,6 +1026,53 @@ class ProjectSimulator:
     def _check_testing_completed(self) -> bool:
         testing_tasks = [t for t in self.tasks if t.is_testing_task]
         return all(t.completed for t in testing_tasks)
+
+    def get_metrics_report(self) -> str:
+        """Возвращает отчет о текущих метриках после корректировки"""
+        report = "=" * 80 + "\n"
+        report += "ОТЧЕТ О МЕТРИКАХ ПОСЛЕ КОРРЕКТИРОВКИ\n"
+        report += "=" * 80 + "\n\n"
+
+        # Сводка по корректировкам
+        report += "КОРРЕКТИРОВКИ МЕТРИК (исходные → текущие):\n"
+
+        # Получаем первую задачу для примера
+        if self.tasks:
+            sample_task = self.tasks[0]
+            report += f"  context_switch_penalty: 0.15 → {sample_task.context_switch_penalty:.3f}\n"
+            report += f"  stochastic_variation_sigma: 0.15 → {sample_task.stochastic_variation_sigma:.3f}\n"
+            report += f"  rework_time_multiplier: 1.20 → {sample_task.rework_time_multiplier:.3f}\n"
+            report += f"  risk_factor: 0.20 → {sample_task.risk_factor:.3f}\n"
+            report += f"  risk_impact: 0.50 → {sample_task.risk_impact:.3f}\n"
+
+            # Находим тестовую задачу для примера
+            test_task = next((t for t in self.tasks if t.is_testing_task), None)
+            if test_task:
+                report += f"  test_failure_rate (пример): {test_task.test_failure_rate:.3f}\n"
+
+            report += f"  interrupt_probability (общая): {self.interrupt_probability:.3f}\n"
+
+        # Статистика по тестам
+        report += "\nСТАТИСТИКА ТЕСТИРОВАНИЯ:\n"
+        report += f"  Всего тестов выполнено: {self.test_statistics['total']}\n"
+        report += f"  Провалено тестов: {self.test_statistics['failed']}\n"
+        if self.test_statistics['total'] > 0:
+            actual_failure_rate = self.test_statistics['failed'] / self.test_statistics['total']
+            report += f"  Фактический test_failure_rate: {actual_failure_rate:.3f}\n"
+
+        # Статистика по рискам
+        report += "\nСТАТИСТИКА РИСКОВ:\n"
+        report += f"  Всего задач с учетом риска: {self.risk_statistics['total']}\n"
+        report += f"  Рисков произошло: {self.risk_statistics['occurred']}\n"
+        if self.risk_statistics['total'] > 0:
+            actual_risk_factor = self.risk_statistics['occurred'] / self.risk_statistics['total']
+            report += f"  Фактический risk_factor: {actual_risk_factor:.3f}\n"
+        if self.risk_statistics['occurred'] > 0:
+            actual_risk_impact = self.risk_statistics['impact_sum'] / self.risk_statistics['occurred']
+            report += f"  Фактический risk_impact: {actual_risk_impact:.3f}\n"
+
+        report += "\n" + "=" * 80 + "\n"
+        return report
 
     def get_report(self) -> str:
         completed_tasks = [t for t in self.tasks if t.completed]
@@ -839,7 +1138,7 @@ class ProjectSimulator:
 
         if incomplete_tasks:
             report += "Невыполненные задачи:\n"
-            for task in incomplete_tasks[:20]:  # Показываем первые 20
+            for task in incomplete_tasks[:20]:
                 deps_status = []
                 for dep_id in task.dependencies:
                     dep_task = self.task_details.get(dep_id)
@@ -921,7 +1220,10 @@ class ProjectSimulator:
                 report += (f"[{time:.2f}] {action} задачи {task_id} ({category}, {hours}ч) "
                            f"разработчиком {dev_name}\n")
 
-        return report
+        metrics_report = self.get_metrics_report()
+        full_report = metrics_report + "\n" + report
+
+        return full_report
 
     def plot_workload(self, show_platforms: bool = False):
         if show_platforms and self.has_platforms:

@@ -134,7 +134,9 @@ def main():
         developers=developers,
         scheduling_strategy=SchedulingStrategy.PARALLEL,
         max_testing_tasks=2,
-        interrupt_probability=0.01
+        interrupt_probability=0.01,  # 1% для V-chart
+        enable_dynamic_metrics=True,  # Включаем динамическую корректировку метрик
+        apply_research_corrections=True  # Применяем корректировки на основе исследований
     )
 
     print("\nЗапуск симуляции...")
